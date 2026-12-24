@@ -126,6 +126,140 @@ console.log(await pipeline.execute()); // 2
 
 Because a run object contains step descriptors rather than functions, it can be serialized as JSON and stored separately from its implementation. Your application is responsible for restoring memory and recreating the registry.
 
+## Real-world example: batch catalog processing
+
+Pipeliner was built for multi-step automation workflows: processing input folders, uploading assets, mapping records to different external schemas, and exporting the results in batches.
+
+The following self-contained example simulates that workflow with ordinary product inventory. The same registered steps and workflow are reused for every record, while each pipeline gets its own memory.
+
+```text
+Input record
+    |
+    v
+Normalize data
+    |
+    v
+Upload images (async)
+    |
+    v
+Map to catalog row -> Map to inventory row
+    |
+    v
+Return mapped records
+    |
+    v
+Collect results for bulk export
+```
+
+```ts
+import { Pipeline, SimpleRegistry, type PipeMemory, type PipeRunObj } from "@desire_rawr/pipeliner";
+
+type Product = {
+  sku: string;
+  title: string;
+  price: number;
+  images: string[];
+};
+
+const products: Product[] = [
+  {
+    sku: "BK-001",
+    title: "  Notebook  ",
+    price: 12.50,
+    images: ["notebook-front.jpg"],
+  },
+  {
+    sku: "PN-002",
+    title: "  Fountain Pen ",
+    price: 25,
+    images: ["pen.jpg"],
+  },
+];
+
+// Demo adapter: replace with your asynchronous asset service.
+async function uploadImages(paths: string[]): Promise<string[]> {
+  return paths.map(
+    (path) => `https://example.com/assets/${encodeURIComponent(path)}`,
+  );
+}
+
+const registry = new SimpleRegistry();
+
+registry.add("normalize", {
+  fn: (mem: PipeMemory) => {
+    mem.product = {
+      ...mem.input,
+      title: mem.input.title.trim(),
+    };
+  },
+});
+
+registry.add("uploadImages", {
+  fn: async (mem: PipeMemory) => {
+    mem.result.imageUrls = await uploadImages(mem.product.images);
+  },
+});
+
+registry.add("mapToCatalog", {
+  fn: (mem: PipeMemory) => {
+    mem.result.catalogRow = {
+      id: mem.product.sku,
+      name: mem.product.title,
+      price: mem.product.price,
+      images: mem.result.imageUrls,
+    };
+  },
+});
+
+registry.add("mapToInventory", {
+  fn: (mem: PipeMemory) => {
+    mem.result.inventoryRow = {
+      SKU: mem.product.sku,
+      Title: mem.product.title,
+      UnitPrice: mem.product.price,
+    };
+  },
+});
+
+registry.add("returnResult", {
+  fn: (mem: PipeMemory) => mem.result,
+});
+
+const workflow: PipeRunObj = [
+  [{ key: "normalize", type: "PIPE_TRANSFORMER" }],
+  [{ key: "uploadImages", type: "PIPE_TRANSFORMER" }],
+  [
+    { key: "mapToCatalog", type: "PIPE_TRANSFORMER" },
+    { key: "mapToInventory", type: "PIPE_TRANSFORMER" },
+  ],
+  [{ key: "returnResult", type: "PIPE_RETURNVAL" }],
+];
+
+const catalogRows = [];
+const inventoryRows = [];
+
+for (const product of products) {
+  const pipeline = new Pipeline(registry)
+    .setMeta({ sku: product.sku })
+    .setMemory({ input: product, result: {} })
+    .setRunObj(workflow);
+
+  const result = await pipeline.execute();
+
+  catalogRows.push(result.catalogRow);
+  inventoryRows.push(result.inventoryRow);
+}
+
+console.log(catalogRows);
+console.log(inventoryRows);
+
+// Pass the collected rows to your own CSV/XLSX exporters or API clients.
+```
+
+This separation lets you add, remove, or reorder workflow steps without rewriting the individual implementations. For instance, you can omit image uploads when an export does not need image URLs, provided the remaining steps do not depend on them.
+
+File reading, API calls, export formats, and persistence are application-level concerns. Pipeliner orchestrates them rather than implementing those services itself.
+
 ## Step functions
 
 Each registered function receives the pipeline memory, complete run object, and current execution position:
